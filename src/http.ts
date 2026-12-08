@@ -4,6 +4,8 @@ import { Journal } from './desk/journal';
 import { briefing, exportCycle } from './desk/release';
 import { receive } from './desk/import';
 import { scanArchive } from './wire/archive';
+import { decodeSegment, SEGMENT_ENVELOPE_BYTES } from './handover/segment';
+import { HandoverStore, HandoverStoreError } from './handover/store';
 
 export interface DeskHTTPOptions {
   directory: string;
@@ -60,7 +62,7 @@ function requireMethod(req: IncomingMessage, method: 'GET' | 'POST'): void {
   if (req.method !== method) throw new HTTPError(405, '此入口不接受该请求方法');
 }
 
-function validateEncoding(req: IncomingMessage): void {
+function validateEncoding(req: IncomingMessage, maximumBytes: number = LIMITS.archiveBytes): void {
   const type = req.headers['content-type']?.split(';', 1)[0]?.trim();
   const encoding = req.headers['content-encoding'];
   if (type !== 'application/octet-stream' || (encoding && encoding !== 'identity')) {
@@ -68,7 +70,7 @@ function validateEncoding(req: IncomingMessage): void {
   }
   if (req.headers['content-length'] !== undefined) {
     const size = Number(req.headers['content-length']);
-    if (!integerIn(size, 0, LIMITS.archiveBytes)) throw new HTTPError(413, '归档长度超过接收预算');
+    if (!integerIn(size, 0, maximumBytes)) throw new HTTPError(413, '上传长度超过接收预算');
   }
 }
 
@@ -87,6 +89,61 @@ async function readBody(req: IncomingMessage): Promise<Buffer> {
   }
   if (size === 0) throw new HTTPError(400, '归档为空');
   return Buffer.concat(parts, size);
+}
+
+async function readSegmentBody(req: IncomingMessage): Promise<Buffer> {
+  validateEncoding(req, SEGMENT_ENVELOPE_BYTES);
+  const parts: Buffer[] = [];
+  let size = 0;
+  for await (const part of req.iterator({ destroyOnReturn: false })) {
+    if (!Buffer.isBuffer(part)) throw new HTTPError(400, '分段需要二进制字节');
+    size += part.length;
+    if (size > SEGMENT_ENVELOPE_BYTES) {
+      req.resume();
+      throw new HTTPError(413, '分段信封超过接收预算');
+    }
+    parts.push(part);
+  }
+  if (size === 0) throw new HTTPError(400, '分段为空');
+  return Buffer.concat(parts, size);
+}
+
+function handoverList(url: URL, store: HandoverStore): Reply {
+  parameters(url, new Set(['district', 'cycle', 'state']));
+  const district = url.searchParams.get('district');
+  const cycleText = url.searchParams.get('cycle');
+  const state = url.searchParams.get('state');
+  if (district !== null && !validDistrict(district)) throw new HTTPError(400, '区段编号无效');
+  let cycle: number | undefined;
+  if (cycleText !== null) {
+    if (!/^[1-9][0-9]{0,9}$/u.test(cycleText) || !integerIn(Number(cycleText), 1, LIMITS.maxMinute)) {
+      throw new HTTPError(400, '无效的周期查询分钟');
+    }
+    cycle = Number(cycleText);
+  }
+  if (state !== null && state !== 'waiting' && state !== 'completed' && state !== 'conflict') {
+    throw new HTTPError(400, '交接状态无效');
+  }
+  const items = store.list({ district: district ?? undefined, cycle, state: state ?? undefined });
+  return { status: 200, body: { total: items.length, items } };
+}
+
+const HANDOVER_PATH = /^\/handovers\/([A-Za-z0-9][A-Za-z0-9._-]{0,63})(\/abort)?$/u;
+
+function handoverView(url: URL, method: string, store: HandoverStore): Reply {
+  const match = HANDOVER_PATH.exec(url.pathname);
+  if (!match) throw new HTTPError(404, '没有此交接入口');
+  const id = match[1];
+  if (method === 'DELETE' || (method === 'POST' && match[2] === '/abort')) {
+    if (method !== 'DELETE' && match[2] !== '/abort') throw new HTTPError(405, '此入口不接受该请求方法');
+    const deleted = store.abort(id);
+    return { status: deleted ? 200 : 404, body: deleted ? { id, aborted: true } : { message: '没有此交接编号' } };
+  }
+  if (method !== 'GET') throw new HTTPError(405, '此入口不接受该请求方法');
+  parameters(url, new Set());
+  const view = store.get(id);
+  if (!view) throw new HTTPError(404, '没有此交接编号');
+  return { status: 200, body: view };
 }
 
 function receipts(url: URL, journal: Journal): Reply {
@@ -136,7 +193,14 @@ function routeExport(url: URL, journal: Journal, district: string): Reply {
   };
 }
 
-function views(req: IncomingMessage, url: URL, journal: Journal): Reply {
+function views(req: IncomingMessage, url: URL, journal: Journal, handovers: HandoverStore): Reply {
+  if (url.pathname === '/handovers') {
+    requireMethod(req, 'GET');
+    return handoverList(url, handovers);
+  }
+  if (url.pathname.startsWith('/handovers/')) {
+    return handoverView(url, req.method ?? 'GET', handovers);
+  }
   requireMethod(req, 'GET');
   if (url.pathname === '/' || url.pathname === '/health') {
     parameters(url, new Set());
@@ -149,9 +213,26 @@ function views(req: IncomingMessage, url: URL, journal: Journal): Reply {
   throw new HTTPError(404, '没有此入口');
 }
 
-async function upload(req: IncomingMessage, url: URL, journal: Journal): Promise<Reply> {
+async function upload(req: IncomingMessage, url: URL, journal: Journal, handovers: HandoverStore): Promise<Reply> {
   requireMethod(req, 'POST');
   parameters(url, new Set());
+  if (url.pathname === '/handovers/segments') {
+    const bytes = await readSegmentBody(req);
+    const segment = decodeSegment(bytes);
+    const result = handovers.submit({
+      id: segment.id,
+      index: segment.index,
+      total: segment.total,
+      offset: segment.offset,
+      totalLength: segment.totalLength,
+      digest: segment.digest,
+      payload: segment.payload,
+    });
+    if (!result.ok) {
+      return { status: 409, body: { state: 'conflict', code: result.code, message: result.message, handover: result.handover } };
+    }
+    return { status: 200, body: { state: result.handover.state, ack: result.ack, handover: result.handover } };
+  }
   const bytes = await readBody(req);
   if (url.pathname === '/inspect') {
     const scan = scanArchive(bytes);
@@ -178,6 +259,9 @@ async function upload(req: IncomingMessage, url: URL, journal: Journal): Promise
 
 function describeError(error: unknown): Reply {
   if (error instanceof HTTPError) return { status: error.status, body: { message: error.message } };
+  if (error instanceof HandoverStoreError) {
+    return { status: error.httpStatus, body: { code: error.code, message: error.message } };
+  }
   if (error instanceof WireError || error instanceof InputError) {
     return { status: 422, body: { message: error.message } };
   }
@@ -204,18 +288,21 @@ export function createDeskServer(options: DeskHTTPOptions): Server {
   const maximum = options.maxUploads ?? 3;
   if (!integerIn(maximum, 1, 12)) throw new RangeError('并发上传容量应为 1 到 12');
   const journal = new Journal(options.directory);
+  const handovers = new HandoverStore(options.directory, bytes => receive(journal, bytes));
   let uploads = 0;
   async function handle(request: IncomingMessage): Promise<Reply> {
     const url = new URL(request.url ?? '/', 'http://localhost');
-    if (url.pathname !== '/archive' && url.pathname !== '/inspect') return views(request, url, journal);
-    validateEncoding(request);
+    const uploadPath = url.pathname === '/archive' || url.pathname === '/inspect'
+      || url.pathname === '/handovers/segments';
+    if (!uploadPath) return views(request, url, journal, handovers);
+    validateEncoding(request, url.pathname === '/handovers/segments' ? SEGMENT_ENVELOPE_BYTES : LIMITS.archiveBytes);
     if (uploads >= maximum) {
       request.resume();
       throw new HTTPError(503, '归档接收繁忙，请稍后重试');
     }
     uploads += 1;
     try {
-      return await upload(request, url, journal);
+      return await upload(request, url, journal, handovers);
     } finally {
       uploads -= 1;
     }

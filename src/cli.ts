@@ -7,6 +7,8 @@ import { briefing, exportCycle } from './desk/release';
 import { compareCycles } from './desk/delta';
 import { handover } from './fixtures';
 import { scanArchive } from './wire/archive';
+import { encodeSegment, decodeSegment, splitArchive, SEGMENT_ENVELOPE_BYTES } from './handover/segment';
+import { HandoverStore } from './handover/store';
 
 const usage = [
   '海冰交接台',
@@ -17,17 +19,25 @@ const usage = [
   'export DESK DISTRICT ISSUER OUT [MINUTE]  输出单一来源归档',
   'compare DESK DISTRICT FROM TO 比较交接周期及冰量变化',
   'receipts DESK                查看已处理的归档回执',
+  'segment-split ID ARCHIVE OUT [CHUNK]  把归档切成分段信封文件',
+  'handover-receive DESK SEGMENT-FILE     接收一个分段信封并回报交接状态',
+  'handover-show DESK ID        查看一个交接编号的分段与入账状态',
+  'handover-list DESK [STATE]   列出等待补传、已完成或冲突的交接',
 ].join('\n');
 
 export function readArchive(path: string): Buffer {
+  return readBoundedFile(path, LIMITS.archiveBytes, '归档应是预算以内的普通文件');
+}
+
+function readBoundedFile(path: string, maximum: number, reason: string): Buffer {
   const descriptor = openSync(path, 'r');
   try {
     const stat = fstatSync(descriptor);
-    if (!stat.isFile() || stat.size > LIMITS.archiveBytes) {
-      throw new InputError('归档应是预算以内的普通文件');
+    if (!stat.isFile() || stat.size > maximum) {
+      throw new InputError(reason);
     }
     const bytes = readFileSync(descriptor);
-    if (bytes.length > LIMITS.archiveBytes) throw new InputError('归档读取后超出预算');
+    if (bytes.length > maximum) throw new InputError(reason);
     return bytes;
   } finally {
     closeSync(descriptor);
@@ -102,6 +112,54 @@ export function run(args: string[]): number {
       expect(values, 1);
       print(new Journal(values[0]).view().receipts);
       return 0;
+    case 'segment-split': {
+      expect(values, 3, 4);
+      const [id, archivePath, outDir, chunkText] = values;
+      const chunkSize = chunkText === undefined ? 64 * 1024 : Number(chunkText);
+      if (!Number.isInteger(chunkSize) || chunkSize < 1 || chunkSize > LIMITS.archiveBytes) {
+        throw new InputError('分段大小应为预算以内的正整数');
+      }
+      const parts = splitArchive(id, readArchive(archivePath), chunkSize);
+      mkdirSync(outDir, { recursive: true });
+      const files: string[] = [];
+      for (const part of parts) {
+        const path = join(outDir, String(part.index).padStart(4, '0') + '.seg');
+        writeFileSync(path, encodeSegment(part));
+        files.push(path);
+      }
+      print({ id, segments: parts.length, totalLength: parts[0]?.totalLength ?? 0, directory: outDir, files });
+      return 0;
+    }
+    case 'handover-receive': {
+      expect(values, 2);
+      const [desk, segmentPath] = values;
+      const segment = decodeSegment(readBoundedFile(segmentPath, SEGMENT_ENVELOPE_BYTES, '分段信封超出接收预算'));
+      const result = new HandoverStore(desk).submit({
+        id: segment.id, index: segment.index, total: segment.total, offset: segment.offset,
+        totalLength: segment.totalLength, digest: segment.digest, payload: segment.payload,
+      });
+      print(result);
+      return result.ok ? 0 : 3;
+    }
+    case 'handover-show': {
+      expect(values, 2);
+      const view = new HandoverStore(values[0]).get(values[1]);
+      if (!view) {
+        print({ id: values[1], message: '没有此交接编号' });
+        return 3;
+      }
+      print(view);
+      return view.state === 'conflict' ? 4 : 0;
+    }
+    case 'handover-list': {
+      expect(values, 1, 2);
+      const state = values[1];
+      if (state !== undefined && state !== 'waiting' && state !== 'completed' && state !== 'conflict') {
+        throw new InputError('交接状态应为 waiting、completed 或 conflict');
+      }
+      print(new HandoverStore(values[0]).list(state ? { state: state as 'waiting' | 'completed' | 'conflict' } : {}));
+      return 0;
+    }
     default:
       throw new InputError('命令无效，请查看帮助');
   }
