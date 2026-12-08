@@ -1,0 +1,19 @@
+{
+  "name": "ice-desk-archive",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "scripts": {
+    "build": "node node_modules/typescript/bin/tsc -p tsconfig.json",
+    "test": "npm run build && node --test dist/tests/*.test.js",
+    "acceptance": "node dist/src/acceptance.js",
+    "start": "node dist/src/http.js"
+  },
+  "engines": {
+    "node": ">=22 <23"
+  },
+  "devDependencies": {
+    "@types/node": "22.15.3",
+    "typescript": "5.8.3"
+  }
+}
